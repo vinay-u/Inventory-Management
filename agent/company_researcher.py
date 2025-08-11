@@ -6,6 +6,7 @@ import sys
 import time
 from dataclasses import dataclass, asdict
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
@@ -68,6 +69,12 @@ FOUNDED_REGEX = re.compile(r"(founded\s+in\s+|since\s+)(\d{4})", re.IGNORECASE)
 HQ_REGEX = re.compile(r"headquarters?\s*(?:in|:)\s*([A-Za-z\s,.-]{3,})", re.IGNORECASE)
 EMPLOYEE_RANGE_REGEX = re.compile(r"(\d{1,3},?\d{0,3}|\d{1,3})\s*[-–—to]{1,3}\s*(\d{1,3},?\d{0,3}|\d{1,3})\s*employees", re.IGNORECASE)
 
+PAIN_HEADINGS = re.compile(
+    r"\b(pain|problem|challenge|struggle|issues?|why\s+us|why\s+we|we\s+solve|what\s+we\s+solve|benefits|value)\b",
+    re.IGNORECASE,
+)
+PRODUCT_KEYWORDS = re.compile(r"\b(product|products|solution|solutions|platform|suite|features)\b", re.IGNORECASE)
+
 
 @dataclass
 class CompanyProfile:
@@ -86,6 +93,9 @@ class CompanyProfile:
     logos: List[str]
     crunchbase_url: Optional[str]
     schema_org: Optional[dict]
+    value_proposition: Optional[str]
+    pain_points: List[str]
+    products: List[Dict[str, Optional[str]]]
 
 
 def normalize_url(url: Optional[str]) -> Optional[str]:
@@ -104,6 +114,13 @@ def get_domain(url: str) -> str:
     if not extract.suffix:
         return extract.domain
     return f"{extract.domain}.{extract.suffix}"
+
+
+def same_domain(url: str, base_domain: str) -> bool:
+    try:
+        return get_domain(url) == base_domain
+    except Exception:
+        return False
 
 
 def http_get(url: str) -> Optional[requests.Response]:
@@ -359,6 +376,193 @@ def analyze_linkedin(linkedin_url: Optional[str]) -> Tuple[Optional[str], Option
     return industry, employee_range
 
 
+# --- New: value proposition, pain points, and products ---
+
+def extract_value_proposition(soup: BeautifulSoup, fallback_desc: Optional[str]) -> Optional[str]:
+    # Prefer prominent hero messaging: first H1 and nearby paragraph
+    first_h1 = soup.find("h1")
+    if first_h1 and first_h1.get_text(strip=True):
+        h1_text = first_h1.get_text(" ", strip=True)
+        # Find a sibling paragraph or next paragraph
+        para = first_h1.find_next(["p", "div"])
+        para_text = None
+        if para:
+            para_text = para.get_text(" ", strip=True)[:200]
+        if para_text and len(para_text) >= 20:
+            return f"{h1_text} — {para_text}"
+        if h1_text:
+            return h1_text
+    # Use OpenGraph or meta description as fallback
+    og = extract_meta(soup, [("property", "og:description")])
+    if og:
+        return og
+    if fallback_desc:
+        return fallback_desc
+    title = soup.title.string.strip() if soup.title and soup.title.string else None
+    return title
+
+
+def section_text_after_heading(heading) -> str:
+    buf: List[str] = []
+    for sib in heading.find_all_next():
+        if getattr(sib, "name", None) in {"h1", "h2", "h3"}:
+            break
+        if getattr(sib, "name", None) in {"p", "li", "div"}:
+            txt = sib.get_text(" ", strip=True)
+            if txt:
+                buf.append(txt)
+        if len(" ".join(buf)) > 600:
+            break
+    return " ".join(buf)
+
+
+def extract_pain_points_from_soup(soup: BeautifulSoup) -> List[str]:
+    pains: List[str] = []
+    # Look for headings that indicate challenges or problems
+    for heading in soup.find_all(["h1", "h2", "h3"]):
+        text = heading.get_text(" ", strip=True)
+        if not text or not PAIN_HEADINGS.search(text):
+            continue
+        # Collect following list items or short paragraphs
+        collected: List[str] = []
+        ul = heading.find_next(["ul", "ol"]) if heading else None
+        if ul:
+            for li in ul.find_all("li", limit=6):
+                li_text = li.get_text(" ", strip=True)
+                if li_text and 10 <= len(li_text) <= 240:
+                    collected.append(li_text)
+        if not collected:
+            sec = section_text_after_heading(heading)
+            if sec:
+                # Split into sentence-like chunks
+                parts = re.split(r"(?<=[.!?])\s+", sec)
+                for p in parts:
+                    p = p.strip()
+                    if 15 <= len(p) <= 220 and any(k in p.lower() for k in ["problem", "challenge", "struggle", "pain", "waste", "manual", "slow", "inefficient", "costly"]):
+                        collected.append(p)
+        for c in collected:
+            if c not in pains:
+                pains.append(c)
+        if len(pains) >= 8:
+            break
+    return pains[:8]
+
+
+def collect_product_links(soup: BeautifulSoup, base_url: str, base_domain: str) -> List[str]:
+    links: List[str] = []
+    for a in soup.find_all("a", href=True):
+        txt = a.get_text(" ", strip=True)
+        href = a["href"].strip()
+        if not href:
+            continue
+        if not PRODUCT_KEYWORDS.search(txt) and not PRODUCT_KEYWORDS.search(href):
+            continue
+        abs_url = urljoin(base_url, href)
+        if same_domain(abs_url, base_domain) and abs_url not in links and len(abs_url) < 200:
+            # Avoid pure anchors or mailto
+            if abs_url.startswith("http") and "mailto:" not in abs_url and "#" not in a["href"]:
+                links.append(abs_url)
+        if len(links) >= 12:
+            break
+    return links
+
+
+def parse_product_from_schema(schema_obj: dict) -> Optional[Dict[str, Optional[str]]]:
+    obj_type = schema_obj.get("@type")
+    types = []
+    if isinstance(obj_type, list):
+        types = [t.lower() for t in obj_type if isinstance(t, str)]
+    elif isinstance(obj_type, str):
+        types = [obj_type.lower()]
+    if not any(t in {"product", "offer", "service"} for t in types):
+        return None
+    name = safe_get(schema_obj, "name")
+    desc = safe_get(schema_obj, "description")
+    url = safe_get(schema_obj, "url")
+    return {"name": name, "description": desc, "url": url}
+
+
+def extract_products_on_page(soup: BeautifulSoup, page_url: str) -> List[Dict[str, Optional[str]]]:
+    products: List[Dict[str, Optional[str]]] = []
+    # From JSON-LD
+    for node in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        try:
+            data = json.loads(node.string or node.text or "{}")
+        except Exception:
+            continue
+        objs = data if isinstance(data, list) else [data]
+        for obj in objs:
+            if isinstance(obj, dict):
+                prod = parse_product_from_schema(obj)
+                if prod and prod not in products:
+                    if not prod.get("url"):
+                        prod["url"] = page_url
+                    products.append(prod)
+    # From visible cards or lists: look for sections with product keywords
+    cards = []
+    for section in soup.find_all(["section", "div", "article"]):
+        header = section.find(["h2", "h3", "h4"]) if section else None
+        header_txt = header.get_text(" ", strip=True).lower() if header else ""
+        if header and PRODUCT_KEYWORDS.search(header_txt):
+            # Gather first few item blocks
+            for item in section.find_all(["article", "div", "li"], limit=6):
+                title_tag = item.find(["h3", "h4", "strong"]) or item.find("a")
+                desc_tag = item.find("p")
+                title = title_tag.get_text(" ", strip=True)[:120] if title_tag else None
+                desc = desc_tag.get_text(" ", strip=True)[:280] if desc_tag else None
+                if title and len(title) >= 2:
+                    url = None
+                    a = item.find("a", href=True) or title_tag if title_tag and getattr(title_tag, "name", None) == "a" and title_tag.get("href") else None
+                    if a and a.get("href"):
+                        url = urljoin(page_url, a.get("href"))
+                    cards.append({"name": title, "description": desc, "url": url})
+            break
+    products.extend(cards)
+    # Fallback to page title for a single product page
+    if not products:
+        title = soup.title.get_text(strip=True)[:120] if soup.title else None
+        meta_desc = extract_meta(soup, [("name", "description")])
+        if title or meta_desc:
+            products.append({"name": title, "description": meta_desc, "url": page_url})
+    # Deduplicate by name
+    dedup: Dict[str, Dict[str, Optional[str]]] = {}
+    for p in products:
+        key = (p.get("name") or "").lower()
+        if key and key not in dedup:
+            dedup[key] = p
+    return list(dedup.values())[:8]
+
+
+def analyze_products(website_url: str, soup: BeautifulSoup, about_soup: Optional[BeautifulSoup]) -> List[Dict[str, Optional[str]]]:
+    base_domain = get_domain(website_url)
+    candidates = collect_product_links(soup, website_url, base_domain)
+    if about_soup:
+        candidates += [u for u in collect_product_links(about_soup, website_url, base_domain) if u not in candidates]
+    products: List[Dict[str, Optional[str]]] = []
+    # Also check if homepage JSON-LD declares products
+    products += extract_products_on_page(soup, website_url)
+    seen_pages = set()
+    for url in candidates[:6]:
+        if url in seen_pages:
+            continue
+        seen_pages.add(url)
+        resp = http_get(url)
+        if not resp or not resp.text:
+            continue
+        psoup = BeautifulSoup(resp.text, "lxml")
+        products.extend(extract_products_on_page(psoup, url))
+        time.sleep(0.2)
+    # Deduplicate by name/url
+    unique: Dict[Tuple[Optional[str], Optional[str]], Dict[str, Optional[str]]] = {}
+    for p in products:
+        key = ((p.get("name") or "").lower(), (p.get("url") or "").lower())
+        if key not in unique:
+            unique[key] = p
+    return list(unique.values())[:12]
+
+# --- end new ---
+
+
 def build_profile(website_url: str, linkedin_url: Optional[str]) -> CompanyProfile:
     resp = http_get(website_url)
     if not resp or not resp.text:
@@ -437,6 +641,13 @@ def build_profile(website_url: str, linkedin_url: Optional[str]) -> CompanyProfi
         crunchbase_url = link
         break
 
+    # New: value prop, pain points, products
+    value_prop = extract_value_proposition(soup, description)
+    pain_points = extract_pain_points_from_soup(soup)
+    if about_soup and len(pain_points) < 3:
+        pain_points += [p for p in extract_pain_points_from_soup(about_soup) if p not in pain_points]
+    products = analyze_products(website_url, soup, about_soup)
+
     profile = CompanyProfile(
         name=name,
         website=website_url,
@@ -453,6 +664,9 @@ def build_profile(website_url: str, linkedin_url: Optional[str]) -> CompanyProfi
         logos=logos,
         crunchbase_url=crunchbase_url,
         schema_org=schema_org,
+        value_proposition=value_prop,
+        pain_points=pain_points,
+        products=products,
     )
     return profile
 
